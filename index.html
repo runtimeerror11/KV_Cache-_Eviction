@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When Does KV-Cache Eviction Fail? | Team 20</title>
+<style>
+  :root { --ink:#1d2330; --muted:#5b6474; --accent:#1f6feb; --line:#e3e7ee; --bg:#ffffff; --tint:#f5f8fc; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color:var(--ink); background:var(--bg); line-height:1.6; }
+  main { max-width: 900px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
+  h1 { font-size: 2.2rem; line-height:1.2; margin: 0 0 .4rem; }
+  h2 { font-size: 1.5rem; margin: 2.6rem 0 .6rem; padding-top:.4rem; border-top:1px solid var(--line); }
+  h3 { font-size: 1.12rem; margin: 1.6rem 0 .4rem; }
+  p, li { font-size: 1rem; }
+  .byline { color: var(--muted); margin: 0 0 1.2rem; }
+  .links { display:flex; flex-wrap:wrap; gap:.6rem; margin: 1rem 0 1.4rem; }
+  .links a { display:inline-block; padding:.5rem .9rem; border:1px solid var(--accent); border-radius:999px; color:var(--accent); text-decoration:none; font-weight:600; font-size:.92rem; }
+  .links a:hover { background: var(--accent); color:#fff; }
+  .links a.todo { border-style:dashed; color:#a15c00; border-color:#a15c00; }
+  .tldr { background: var(--tint); border-left: 4px solid var(--accent); padding: 1rem 1.2rem; border-radius: 6px; }
+  .tldr p { margin: .3rem 0; }
+  figure { margin: 1.4rem 0; }
+  figure img { width:100%; height:auto; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  figcaption { color: var(--muted); font-size:.9rem; margin-top:.4rem; }
+  table { width:100%; border-collapse: collapse; margin: .8rem 0 1.2rem; font-size:.92rem; }
+  th, td { text-align:left; padding:.45rem .55rem; border-bottom:1px solid var(--line); vertical-align: top; }
+  th { background: var(--tint); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  code { background:#f2f4f7; padding:.05rem .3rem; border-radius:4px; font-size:.92em; }
+  pre { background:#f2f4f7; padding:.8rem 1rem; border-radius:6px; overflow-x:auto; font-size:.88rem; }
+  .callout { background:#fff8e6; border-left:4px solid #d99a00; padding:.8rem 1rem; border-radius:6px; margin:1.2rem 0; }
+  .footer { color: var(--muted); font-size:.88rem; margin-top:3rem; border-top:1px solid var(--line); padding-top:1rem; }
+  .table-wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>When Does KV-Cache Eviction Fail?</h1>
+<p class="byline">Team 20 · CS3.406 Programming AI Accelerators · Suparshwa Patil, Anurag Kukreti, Bidisha Shaw</p>
+
+<div class="links">
+  <a class="todo" href="PASTE_SLIDES_LINK_HERE">Final presentation (slides)</a>
+  <a class="todo" href="PASTE_VIDEO_LINK_HERE">Presentation video</a>
+  <a href="https://github.com/anuragkukreti07/kv-cache-eviction-study">Code on GitHub</a>
+  <a href="Team20_Project_Story.md">Full project story (every phase, every number)</a>
+</div>
+
+<div class="tldr">
+  <p><strong>Short version.</strong> Eviction saves memory by deleting tokens, and it fails silently: the model loses a fact it needs, while perplexity (the usual quality metric) reports nothing wrong.</p>
+  <p>Storing the would-be-deleted tokens at low precision keeps them. Uniform INT3 matches full-precision accuracy at 25% of the memory. Selecting with the question and then quantizing (a hybrid) gets within about one point of full precision on both Llama models at 12.5% of the memory, and beats SnapKV by 10 to 23 points.</p>
+  <p>A fused Triton kernel reads the packed low-bit cache inside attention. With it, decoding is 1.9 to 4.1× faster than FP16 at long contexts, because 4 to 8× more sequences fit on the GPU.</p>
+</div>
+
+<h2>1. The problem</h2>
+<p>A language model keeps a key and a value vector for every token it has read, in every layer. This <strong>KV cache</strong> grows with the context and the number of users. For Llama-3.2-3B it is 112 KiB per token in FP16, so 8 users at 16K tokens need about 14 GiB, more than twice the size of the model's weights.</p>
+<p>Generation is limited by memory traffic. Each new token reads the whole cache, so the time per token is roughly (weight bytes + cache bytes) ÷ memory bandwidth. On our L40S (745 GB/s achievable, 864 GB/s spec), a big cache makes every token slower, and the cache is what limits how many users fit.</p>
+<p><strong>Eviction</strong> is the standard fix: keep a budget (say 25% of the tokens) and delete the rest. The open question is <em>which</em> tokens are safe to delete, and whether the savings survive on real hardware.</p>
+
+<h2>2. What we did</h2>
+<p>The project ran in phases, and each phase was driven by what the previous one exposed:</p>
+<div class="table-wrap">
+<table>
+  <tr><th>Phase</th><th>Question</th><th>Answer</th></tr>
+  <tr><td>1 (Evaluation 1)</td><td>When does eviction fail, and why?</td><td>It deletes facts that look unimportant until they are needed. Perplexity hides this. Proposal: keep the low-ranked tokens at 2 bits ("soft eviction") and fuse the unpacking into the kernel.</td></tr>
+  <tr><td>2a</td><td>Do mixed-precision tiers beat uniform quantization at the same memory?</td><td>No. Uniform INT3 matched FP16 at 25% memory. Our tiers, ranked by past attention, lost. That ranking was no better than random.</td></tr>
+  <tr><td>2b</td><td>Was the ranking the problem? Can select-then-quantize win at tight budgets?</td><td>Yes to both. Ranking with the question fixed the tiers. Hybrids beat SnapKV at 12.5% memory. Kernel v2 became faster than FP16.</td></tr>
+  <tr><td>2c</td><td>What if the cache must be compressed before the question is known?</td><td>SnapKV collapses (it loses 35 to 54 points). Hybrids lose much less. Deleting depends on knowing the question; lowering precision does not.</td></tr>
+  <tr><td>3</td><td>Do the savings survive in real generation?</td><td>With the kernel inside the full model, answers match the unpack-first path, INT4 is lossless, and throughput is 1.9 to 4.1× FP16 at long contexts.</td></tr>
+  <tr><td>4 (Evaluation 2 feedback)</td><td>INT3 path, lower registers, full-decode CUDA graph, model-generated summaries</td><td>INT3 is lossless at 25% memory with INT4-level speed. Capping registers hurts. A whole-step CUDA graph makes batch-1 decoding faster than FP16 on the 3B models. Longer summaries mostly copy the answer.</td></tr>
+</table>
+</div>
+
+<p>Everything is compared at <strong>matched memory</strong> (the cache's actual bytes, including scales and the FP16 window), on the same prompts, with 95% paired-bootstrap confidence intervals. We tested Llama-3.2-3B, Qwen2.5-3B and Llama-3.1-8B on RULER (13 long-context tasks at 4K and 16K tokens).</p>
+
+<h2>3. Results</h2>
+
+<h3>3.1 Eviction deletes facts silently</h3>
+<p>In phase 1, H2O keeping 50% of tokens scored a perplexity ratio of 1.00, i.e. no measurable change. But it found the hidden fact in only 22% of prompts. In 95% of the failures we checked, the fact's tokens had been deleted. Storing the same low-ranked tokens at INT2 instead found the fact in 96% of prompts at the same memory.</p>
+
+<h3>3.2 Ranking decides whether tiers work</h3>
+<p>Ranking pages by past attention put the needle in FP16 only 31 to 39% of the time. Ranking with the question (SnapKV's last-32-query window, one fresh score per page) moved it to <strong>78 to 89%</strong>, even though only 5% of pages were FP16. The tiers went from losing to uniform INT3 to winning: Llama-3B from 84.0 to 87.8, Qwen-3B from 68.7 to 83.2.</p>
+<figure>
+  <img src="figures/fig_2b_needle_precision.png" alt="Where the needle's tokens are stored under past-attention vs question-aware ranking">
+  <figcaption>Precision of the needle's tokens across all layers and heads. Question-aware ranking keeps them in FP16 far more often.</figcaption>
+</figure>
+
+<h3>3.3 Matched memory: uniform INT3 and hybrids</h3>
+<p>At 25% of FP16 memory, uniform INT3 matched full precision on both 3B models (RULER 87.1 vs 86.7 on Llama, 85.8 vs 87.1 on Qwen). At 12.5%, below INT2's cost, selection is required. Here the hybrids (select with the question, then store the kept tokens at INT3 or INT4) did best:</p>
+<div class="table-wrap">
+<table>
+  <tr><th>12.5% of FP16 memory</th><th class="num">SnapKV</th><th class="num">Best hybrid</th><th class="num">Hybrid − SnapKV (95% CI)</th><th class="num">Hybrid vs FP16</th></tr>
+  <tr><td>Llama-3.2-3B</td><td class="num">75.2</td><td class="num">85.6</td><td class="num">+10.4 [+6.9, +14.3]</td><td class="num">−1.1 (not significant)</td></tr>
+  <tr><td>Qwen2.5-3B</td><td class="num">58.5</td><td class="num">81.7</td><td class="num">+23.2 [+18.4, +28.1]</td><td class="num">−5.4</td></tr>
+  <tr><td>Llama-3.1-8B</td><td class="num">82.0</td><td class="num">95.2</td><td class="num">+13.2 [+8.5, +18.4]</td><td class="num">+0.3 (FP16 level)</td></tr>
+</table>
+</div>
+<figure>
+  <img src="figures/fig_2b_accuracy_vs_memory.png" alt="RULER score vs memory for five cache families on three models">
+  <figcaption>RULER score against memory for the five cache families, three models. Hybrids sit at the top-left of the tight-budget region.</figcaption>
+</figure>
+<p>The honest read: at 25% memory, uniform INT3 is already as good as FP16, so the tiers can at best tie it. The benefit of selection shows up only below INT2's cost.</p>
+
+<h3>3.4 Without the question, deleting is fragile; storing is not</h3>
+<p>Phase 2c hid the question from the compressor, using a fixed probe sentence, and then the model's own summary as a stand-in. Methods that only lower precision lost 3 to 7 points. Methods that delete most tokens lost 35 to 54 points. Hybrids beat SnapKV by 34 to 46 points at 12.5% when the question is hidden. In phase 3, a 32-token self-written summary lifted SnapKV by 26 to 32 points, but no stand-in closed the 12 to 18 point gap to FP16. Uniform quantization needs no stand-in at all.</p>
+<figure>
+  <img src="figures/fig_2c_deletion_sensitivity.png" alt="Points lost without the question vs share of tokens deleted">
+  <figcaption>Points lost when the question is hidden, against how many tokens each method deletes.</figcaption>
+</figure>
+
+<h2>4. The kernel</h2>
+<p>The naive path unpacks the low-bit cache into a full FP16 copy and then runs standard attention. That writes and re-reads the cache, so it moves more bytes than plain FP16 and was 2.4× slower in QEvict's measurements. Our fused Triton kernel unpacks the codes <em>in registers</em> inside attention. Only the small packed bytes cross memory. Its main pieces:</p>
+<ul>
+  <li><strong>Split-K decode with an exact merge.</strong> Each thread block handles a chunk of 32-token pages, and a log-sum-exp merge combines the chunks. This is exactly the softmax over all tokens, not an approximation.</li>
+  <li><strong>Key-scale folding.</strong> <code>q·k = (q⊙s)·c + q·z</code>, so keys never need rebuilding.</li>
+  <li><strong>One launch per precision pool</strong>, with a per-head page table.</li>
+  <li><strong>INT3 as two bit planes</strong> (a 2-bit plane and a 1-bit plane per row), costing exactly 3 bits per value plus scales.</li>
+</ul>
+<p>Version 1 was correct but limited by load instructions. Nsight Compute showed it was reading each packed byte several times. Version 2 loads each packed byte once, as 32-bit words, and gives each precision pool enough blocks to fill the GPU. Version 2 is up to <strong>2.4× faster than FP16 attention</strong> per layer (INT2, 131K tokens, batch 8: 2.44 ms vs 5.81 ms).</p>
+<figure>
+  <img src="figures/fig_kernel_v1_v2.png" alt="One attention layer: FP16 SDPA, unpack-then-attend, kernel v1 and kernel v2">
+  <figcaption>One attention layer, CUDA-graph timed. The naive path collapses at long contexts; v2 beats FP16.</figcaption>
+</figure>
+<p><strong>Phase 4 tuning.</strong> A sweep of 864 configurations found that capping registers causes spills and makes the kernel slower. Two warps per block is 1.23 to 1.48× faster than the default, giving 2.4 to 3.4× FP16 per layer. Nsight showed the limit is instruction throughput (compute about 63% busy, DRAM 23 to 40%), not occupancy: the faster setting had <em>lower</em> occupancy.</p>
+
+<h2>5. End to end on one L40S</h2>
+<p>With the kernel inside the Hugging Face model, real packed bytes, and prefill unchanged:</p>
+<ul>
+  <li><strong>Correct:</strong> the kernel gives the same tokens as unpack-first on 97 to 100% of prompts.</li>
+  <li><strong>Lossless:</strong> INT4 on all three models; INT3 (phase 4) at 84.9, 86.2 and 94.6 vs FP16's 84.8, 85.9 and 94.9.</li>
+  <li><strong>Faster and bigger:</strong> best throughput is 1.9 to 4.1× FP16 at 4K to 30K tokens. The gain is mostly capacity: Llama-8B at 30K goes from batch 4 to batch 32.</li>
+  <li><strong>Batch 1 after the CUDA graph:</strong> the whole decode step is captured once and replayed. On Llama-3B (4K) it takes 13.1 ms per token against 19.3 ms for FP16 (1.47× faster). On Qwen-3B it is 1.71×. On Llama-8B it only ties, because its 16 GB of weights set a floor of about 21 ms per step.</li>
+</ul>
+<figure>
+  <img src="figures/fig_3a_best_throughput.png" alt="Best tokens per second at the largest batch that fits, three models and three context lengths">
+  <figcaption>Best tokens per second at the largest batch each cache format fits, three models, three context lengths.</figcaption>
+</figure>
+
+<h3>5.1 Energy per generated token</h3>
+<p>We measured board energy with NVML's energy counter, read before and after about six seconds of decoding and divided by generated tokens. Each cell is a median over rounds. No other process shared the GPU in any measured row.</p>
+<div class="table-wrap">
+<table>
+  <tr><th>Model, context</th><th class="num">Batch</th><th class="num">FP16 eager (mJ/token)</th><th class="num">Fused INT4 (mJ/token)</th><th class="num">Fused INT3 (mJ/token)</th><th class="num">FP16 ÷ INT3 (higher = less energy)</th></tr>
+  <tr><td>Llama-3.2-3B, 4K</td><td class="num">1</td><td class="num">3,619</td><td class="num">3,221</td><td class="num">3,208</td><td class="num">1.13</td></tr>
+  <tr><td>Llama-3.2-3B, 4K</td><td class="num">32</td><td class="num">360</td><td class="num">240</td><td class="num">246</td><td class="num">1.46</td></tr>
+  <tr><td>Llama-3.2-3B, 16K</td><td class="num">16</td><td class="num">982</td><td class="num">664</td><td class="num">683</td><td class="num">1.44</td></tr>
+  <tr><td>Llama-3.1-8B, 4K</td><td class="num">1</td><td class="num">6,607</td><td class="num">6,735</td><td class="num">6,870</td><td class="num">0.96</td></tr>
+  <tr><td>Llama-3.1-8B, 4K</td><td class="num">32</td><td class="num">528</td><td class="num">392</td><td class="num">400</td><td class="num">1.32</td></tr>
+  <tr><td>Llama-3.1-8B, 16K</td><td class="num">8</td><td class="num">1,686</td><td class="num">1,377</td><td class="num">1,368</td><td class="num">1.23</td></tr>
+</table>
+</div>
+<p>At batch 1 the fused path uses about the same energy as FP16. From batch 8 up it uses between 1.03× and 1.50× less energy per token across the rows we measured, and the gain grows with batch size as the cache starts to dominate. The GPU finishes the same work sooner at a similar power draw. FP16 with a CUDA graph and masked attention was far worse, so we use FP16 eager as the reference. Only the uniform INT4 and INT3 formats were measured for energy. The hybrids were not.</p>
+
+<h2>6. Takeaways</h2>
+<ol>
+  <li><strong>Delete only what the budget forces you to delete, quantize the rest.</strong> Lowering precision degrades gracefully whether or not the question is known. Deleting does not.</li>
+  <li><strong>Perplexity is not enough.</strong> A method can score a perplexity ratio of 1.00 and lose most of the facts a question needs. Use retrieval-style tests such as RULER.</li>
+  <li><strong>Rank with the question when you have it</strong>, and do not trust past attention as a signal. It was no better than random in our tests.</li>
+  <li><strong>Quantization needs a fast kernel.</strong> Unpacking first can be 24× slower end to end. A fused kernel that reads packed bytes turns fewer bytes into real throughput and energy savings.</li>
+  <li><strong>Practical recommendation:</strong> with no question known, use uniform INT3 (or INT4) with a fused kernel: FP16 accuracy, a quarter of the memory, and 1.9 to 2.7× FP16 throughput. Below about 19% of FP16 memory, use a hybrid.</li>
+</ol>
+
+<div class="callout">
+  <strong>Novelty, stated carefully.</strong> Hybrids that combine eviction and mixed-precision storage were published in 2026 (RDKV and HqeKV), so we do not claim to have invented them. Our contribution is the controlled study that explains <em>why</em> they work: the ranking-signal ablation, the needle-precision trace, matched-memory comparisons with confidence intervals on three models, two replications, and a profiled and tuned kernel.
+</div>
+
+<h2>7. Limitations and future work</h2>
+<ul>
+  <li><strong>Scope.</strong> Two 3B models and one 8B model; RULER at 4K and 16K; end-to-end runs up to 30K tokens; one GPU type (L40S).</li>
+  <li><strong>Simulated accuracy in phase 2.</strong> Those runs round values as the packed format would, but keep them in FP16. Phases 3 and 4 confirm INT4 and INT3 with real packed bytes.</li>
+  <li><strong>Not yet timed end to end:</strong> the hybrids that also delete pages. Tuned kernel settings (2 warps) were measured per layer but not yet used in the end-to-end runs, so those runs are conservative.</li>
+  <li><strong>Sample size.</strong> 156 to 260 RULER prompts per method; differences under about 3 points are often not significant.</li>
+  <li><strong>Next steps:</strong> time the deleting hybrids end to end, reduce instructions per byte in the unpacking (lookup tables, integer tensor-core dot products), pack the cache during chunked prefill to lower the prefill peak, and try question-agnostic scoring that needs no summary.</li>
+</ul>
+
+<h2>8. Reproduce it</h2>
+<p>The code, configurations, runners and result summaries are in the repository. Key entry points:</p>
+<pre>kvstudy/tiered.py          tiers, hybrids, per-head ranking and deletion
+kvstudy/quant.py           KIVI-layout quantization, packing (INT2/3/4/8)
+kvstudy/kernels/tiered_attn.py   fused Triton split-K decode kernel (v2 + INT3)
+kvstudy/e2e.py             kernel inside the Hugging Face model, CUDA-graph decode
+scripts/run_eviction.py    needle, perplexity, follow-up and RULER runner
+scripts/e2e_bench.py       end-to-end throughput and memory</pre>
+
+<h2>Team</h2>
+<p>Suparshwa Patil · Anurag Kukreti · Bidisha Shaw. CS3.406 Programming AI Accelerators, Team 20.</p>
+
+<div class="footer">
+  Results come from runs on the course's L40S node. The full write-up, with every phase, method name, confidence interval and reference, is in <a href="Team20_Project_Story.md">Team20_Project_Story.md</a>.
+</div>
+
+</main>
+</body>
+</html>
